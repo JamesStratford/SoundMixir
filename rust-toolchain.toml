@@ -1,0 +1,5 @@
+# CI installs this same version (.github/workflows/ci.yml); bump both together.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]

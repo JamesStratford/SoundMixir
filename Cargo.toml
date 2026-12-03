@@ -1,0 +1,50 @@
+[package]
+name = "soundmixir"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Stream any application's audio into a microphone device: a soundboard without sound files."
+license = "GPL-3.0-or-later"
+publish = false
+
+# Users see the program's file name, so it carries the product's capitalisation.
+[[bin]]
+name = "SoundMixir"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+directories = "6.0.0"
+eframe = "0.38"
+env_logger = "0.11.12"
+global-hotkey = "0.10"
+log = "0.4.35"
+mic-link = { path = "crates/mic-link" }
+mic-setup = { path = "crates/mic-setup" }
+ringbuf = "0.6"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tray-icon = "0.24.2"
+wasapi = "0.28"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace]
+members = [".", "crates/mic-link", "crates/mic-apo", "crates/mic-setup"]
+
+[build-dependencies]
+winresource = "0.1.34"

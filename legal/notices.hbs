@@ -1,0 +1,29 @@
+SoundMixir third-party notices
+==============================
+
+SoundMixir includes the open-source components below. Each is licensed to you under its
+own terms, reproduced in full further down. Nothing in SoundMixir's own licence limits your
+rights under them.
+
+The unmodified source code of every component, including those under the Mozilla Public
+License 2.0, is available from https://crates.io under the name and version listed.
+
+This file is generated from Cargo.lock by cargo-about; do not edit it by hand.
+
+Components
+----------
+{{#each crates}}
+{{package.name}} {{package.version}}: {{license}}
+{{/each}}
+
+Licence texts
+-------------
+{{#each licenses}}
+
+================================================================================
+{{name}} ({{id}})
+Used by:{{#each used_by}} {{crate.name}} {{crate.version}}{{#unless @last}},{{/unless}}{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

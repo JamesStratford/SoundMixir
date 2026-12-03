@@ -1,0 +1,3 @@
+# Hook scripts run under bash, which rejects CRLF line endings.
+*.sh text eol=lf
+.githooks/* text eol=lf

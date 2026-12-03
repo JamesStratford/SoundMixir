@@ -1,0 +1,196 @@
+name: CI
+
+# Trunk-based delivery (docs/ci-cd.md):
+# - PRs into dev run nothing, to save billed Windows minutes: whoever merges runs fmt, clippy
+#   and the tests locally, and the push to test checks again before anything is built.
+# - PRs into hotfix/* run fmt, clippy and the tests on Windows, since a hotfix goes to users.
+# - Run the workflow by hand on any branch to check it the same way.
+# - Fast-forwarding test to a dev commit, or pushing hotfix/*, builds the release once and
+#   publishes it as the `uat` prerelease once that run's own checks pass.
+# - A pushed v* annotated tag publishes that commit's UAT-delivered bytes as a GitHub Release.
+on:
+  push:
+    branches: [test, 'hotfix/**']
+    tags: ['v*']
+  pull_request:
+    branches: ['hotfix/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # Pushes queue instead of cancelling, so a half-published release is never interrupted;
+  # GitHub still collapses several pending pushes into the newest one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    name: Release x64
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/heads/hotfix/'))
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Refuse a test commit that is not on dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/candidate.py source
+      # Pinned to rust-toolchain.toml so a new Rust release can't fail clippy on its own.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --workspace --release --locked
+      - name: Package build with provenance
+        run: python scripts/candidate.py build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: dist/*
+          if-no-files-found: error
+          # A tag can release this build only while the artifact exists.
+          retention-days: 90
+
+  release:
+    name: Fetch the UAT-tested candidate
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Read the release notes from the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/changelog.py for-tag "$GITHUB_REF_NAME" > "$RUNNER_TEMP/changelog.json"
+      - name: Verify the build run, UAT delivery, source tree and bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/candidate.py release
+          cp "$RUNNER_TEMP/changelog.json" dist/changelog.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+
+  # The aggregate result of every run. When neither the build nor the release job ran (a
+  # hotfix PR, or a manual run on another branch) it runs the Rust checks itself, as they
+  # need Windows; on test, hotfix and tag pushes it gates delivery cheaply on Linux.
+  checks:
+    name: CI passed
+    if: always()
+    needs: [native, release]
+    env:
+      CHECKS_HERE: ${{ needs.native.result == 'skipped' && needs.release.result == 'skipped' }}
+    runs-on: ${{ needs.native.result == 'skipped' && needs.release.result == 'skipped' && 'windows-2022' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Pipeline script tests
+        run: python -m unittest discover -s tests -p 'test_*.py'
+      - if: env.CHECKS_HERE == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          components: rustfmt, clippy
+      - if: env.CHECKS_HERE == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: env.CHECKS_HERE == 'true'
+        run: cargo fmt --all --check
+      - if: env.CHECKS_HERE == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: env.CHECKS_HERE == 'true'
+        run: cargo test --workspace
+      - name: Build and release jobs match the event
+        env:
+          NATIVE: ${{ needs.native.result }}
+          RELEASE: ${{ needs.release.result }}
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          case "$EVENT:$REF" in
+            *:refs/tags/*) test "$NATIVE" = skipped && test "$RELEASE" = success ;;
+            pull_request:*) test "$NATIVE" = skipped && test "$RELEASE" = skipped ;;
+            *:refs/heads/test|*:refs/heads/hotfix/*) test "$NATIVE" = success && test "$RELEASE" = skipped ;;
+            *) test "$NATIVE" = skipped && test "$RELEASE" = skipped ;;
+          esac
+
+  deploy:
+    # Build branches replace the `uat` prerelease; release tags publish a version.
+    # candidate.py release looks this job up by its UAT name, so keep the two in step.
+    name: ${{ startsWith(github.ref, 'refs/tags/') && 'Deliver release' || 'Deliver to UAT' }}
+    needs: checks
+    # One of native/release is always skipped; override inherited skip propagation
+    # while still requiring the aggregate gate to pass.
+    if: >-
+      always() && !cancelled() && needs.checks.result == 'success' &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/heads/hotfix/') ||
+      startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'uat' }}
+    permissions:
+      contents: write
+    concurrency:
+      group: deliver-${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'uat' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: dist
+      - name: Refuse a moved release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')
+          if [ "$current" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME now points at $current, not $GITHUB_SHA. Release tags are immutable; cut a new version."
+            exit 1
+          fi
+      - name: Publish the verified build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python scripts/deliver.py

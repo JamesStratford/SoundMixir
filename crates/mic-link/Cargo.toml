@@ -1,0 +1,16 @@
+[package]
+name = "mic-link"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Shared-memory audio link between the SoundMixir app and its microphone effect."
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+] }

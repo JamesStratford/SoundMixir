@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# A commit that changes code the architecture diagram describes must update the
+# diagram, or confirm it still holds with a trailer such as:
+#
+#     Diagram-Reviewed: internal refactor, no change to the flow
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+source .githooks/diagram-watch.sh
+
+message_file="$1"
+watched=$(staged_watched_files)
+[ -z "$watched" ] && exit 0
+is_staged "$DIAGRAM_SOURCE" && exit 0
+grep -qiE '^Diagram-Reviewed:[[:space:]]*[^[:space:]]' "$message_file" && exit 0
+
+cat >&2 <<MSG
+commit-msg: this commit changes code that docs/architecture.excalidraw describes:
+$(echo "$watched" | sed 's/^/    /')
+
+Either update the diagram (and re-render docs/architecture.png), or, if it is still
+accurate, add a trailer to the commit message saying why, for example:
+
+    Diagram-Reviewed: renamed a private helper, no change to the flow
+MSG
+exit 1

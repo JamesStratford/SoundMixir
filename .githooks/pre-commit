@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Keeps docs/architecture.excalidraw and its PNG in step with the code they describe.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+source .githooks/diagram-watch.sh
+
+if is_staged "$DIAGRAM_SOURCE" && ! is_staged "$DIAGRAM_IMAGE"; then
+    cat >&2 <<MSG
+pre-commit: $DIAGRAM_SOURCE changed but $DIAGRAM_IMAGE didn't.
+Re-render the PNG (excalidraw.com: Export image > PNG, or the excalidraw-diagram
+skill's render script) and stage it, so the README shows the new diagram.
+MSG
+    exit 1
+fi
+
+watched=$(staged_watched_files)
+if [ -n "$watched" ] || is_staged "$DIAGRAM_SOURCE"; then
+    echo "pre-commit: checking the architecture diagram against the code..." >&2
+    if ! cargo test --quiet -p soundmixir diagram_facts >/tmp/soundmixir-diagram-check.txt 2>&1; then
+        grep -E "no longer shows|error" /tmp/soundmixir-diagram-check.txt >&2 || cat /tmp/soundmixir-diagram-check.txt >&2
+        echo "pre-commit: the diagram is out of date (cargo test -p soundmixir diagram_facts)." >&2
+        exit 1
+    fi
+fi

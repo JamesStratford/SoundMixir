@@ -1,0 +1,6 @@
+/target
+/dist
+__pycache__/
+# Claude Code: share project settings and hooks, keep personal ones out
+/.claude/settings.local.json
+/.claude/worktrees/

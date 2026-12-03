@@ -1,0 +1,15 @@
+# Code the architecture diagram (docs/architecture.excalidraw) describes.
+# One path or path prefix per line. A commit that changes any of these must also
+# change the diagram, or say in a `Diagram-Reviewed:` trailer why it still holds.
+# Read by .githooks/commit-msg, .githooks/pre-commit and the Claude Code hook in
+# .claude/hooks/diagram-reminder.sh.
+src/audio/engine.rs
+src/audio/scope.rs
+src/audio/sources.rs
+src/hotkeys.rs
+src/settings.rs
+crates/mic-link/src/
+crates/mic-apo/src/
+crates/mic-setup/src/plan.rs
+crates/mic-setup/src/install.rs
+crates/mic-setup/src/elevation.rs

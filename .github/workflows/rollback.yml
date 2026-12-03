@@ -1,0 +1,50 @@
+name: Rollback
+
+# Points customers back at an earlier release without moving any tag (docs/ci-cd.md#rollback).
+# Runs in the `release` environment, so any reviewer set there must approve it.
+on:
+  workflow_dispatch:
+    inputs:
+      restore:
+        description: Earlier release customers should get, e.g. v1.06
+        required: true
+        type: string
+      withdraw:
+        description: Bad release to mark withdrawn, e.g. v1.07 (optional)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deliver-release
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Pin ${{ inputs.restore }} as Latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Roll back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESTORE: ${{ inputs.restore }}
+          WITHDRAW: ${{ inputs.withdraw }}
+        run: |
+          if [ -n "$WITHDRAW" ]; then
+            python scripts/rollback.py "$RESTORE" --withdraw "$WITHDRAW"
+          else
+            python scripts/rollback.py "$RESTORE"
+          fi
