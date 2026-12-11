@@ -53,8 +53,9 @@ select in every app. SoundMixir does neither.
 ## Getting started
 
 1. Build SoundMixir (see [Building](#building)) and run `SoundMixir.exe`.
-2. Under **Mic**, check the selected microphone. Your default communications mic is
-   selected to begin with.
+2. Under **Mic**, check the selected microphone. The mic that Windows calls *Default
+   Device* is selected to begin with, because that's the one apps such as Discord and
+   games record from when they're set to "Default".
 3. Click **Install…** and accept the administrator prompt. Windows audio drops out for a
    few seconds while the audio service restarts.
 4. Under **Source**, pick the app to stream, for example `chrome.exe`. Capture starts
@@ -70,6 +71,11 @@ The status line under the mic shows what's happening:
 | Mic mixer not installed | Click **Install…** |
 | Ready: waiting for an app to use the mic | Installed. Nothing is recording the mic, or the source app isn't running |
 | Mixing into the mic | Working: an app is recording and SoundMixir is feeding it |
+| Checking… | SoundMixir is recording from the mic for a moment to check that Windows loaded the mixer |
+| Not working | Windows didn't load the mixer on this mic. The callout says what to try, and **Save report** collects the details |
+
+After installing, SoundMixir checks the mixer by itself. Click **Test** to check again at
+any time.
 
 ### Hotkeys
 
@@ -147,6 +153,25 @@ soundmixir-mic-setup status  --endpoint "<capture device id>"
 - **One app hears it and another doesn't.** Apps that record in *raw* mode, or take
   exclusive control of the mic, bypass all audio effects. Soundpad has the same
   limitation.
+- **It works on one PC but not another.** Click **Test** under the mic. If it says
+  *Not working*, click **Save report** (or **Settings → Save diagnostic report**) and send
+  the file it shows. The report lists the audio devices, the mixer's install state on the
+  chosen mic, and the end of both logs. It holds device names and Windows settings, not
+  audio.
+- **Discord, a game or Steam doesn't hear it.** Check which mic the app records from.
+  If it's set to "Default", it uses the mic marked *Default Device* in Windows sound
+  settings, and SoundMixir warns when that isn't the mic with the mixer. Pick the same mic
+  in both places. In Discord, also try turning off *Noise suppression* and *Echo
+  cancellation*, which can remove music.
+- **The mic is in use by another app.** An app with *exclusive mode* on can stop the
+  check and other apps from recording. Close it, or turn off *Allow applications to take
+  exclusive control* in the mic's properties.
+- **Windows blocks access to the mic.** Turn on *Let desktop apps access your
+  microphone* in Windows privacy settings.
+- **Logs.** The app writes to `%LOCALAPPDATA%\SoundMixir\logs\soundmixir.log`, and the
+  mixer writes to `%ProgramData%\SoundMixir\logs\effect.log`.
+  `soundmixir-mic-setup.exe diagnose` prints the same install details as the report,
+  without administrator rights.
 - **It stopped working after a driver update.** Reinstalling a mic's driver or vendor
   software (for example G HUB) can rewrite its effect settings. The status shows *not
   installed*. Click **Install…** again.

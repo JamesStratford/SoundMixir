@@ -4,6 +4,7 @@ pub mod controls;
 pub mod devices;
 pub mod engine;
 mod mixer;
+pub mod probe;
 pub mod scope;
 pub mod sources;
 pub mod spectrum;

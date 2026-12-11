@@ -1,5 +1,21 @@
 # Agent notes
 
+## Repositories
+
+Development happens in the private repository `JamesStratford/SoundMixir-private`, the
+`origin` remote: feature branches, PRs into `dev`, `test`/UAT builds for testers, and hotfix
+work. The public repository `JamesStratford/SoundMixir`, the `public` remote, only receives
+releases: each one is a single squashed snapshot commit of a tested private commit, made
+with the publish procedure in the `promote-and-release` skill. Releases and rollbacks
+happen there.
+
+- Never push a private branch, commit or tag to `public`, and never merge or pull between
+  the two histories. The only thing pushed to `public` is a snapshot commit made by
+  `git commit-tree`, whose parent is already on `public`.
+- Push to `public` only when the user asks to publish or release.
+- Public contributions are ported into a private PR (see the skill) rather than merged on
+  `public`.
+
 ## Promotion and releases
 
 Feature PRs merge into `dev`; nothing there is delivered. Follow the
@@ -8,8 +24,9 @@ past that; [docs/ci-cd.md](docs/ci-cd.md) is the pipeline reference.
 
 - Push a `dev` commit to `test` (UAT build for testers) or push a `hotfix/*` branch only
   when the user asks: each build spends billed Windows minutes and replaces what testers run.
-- Push a `v*` release tag only when the user explicitly asks to release, after they have
-  approved the notes: it publishes a release and makes it Latest.
+- Publish a snapshot to `public`, and push a `v*` release tag there, only when the user
+  explicitly asks to release, after they have approved the notes: it makes the code public
+  and publishes a release as Latest. Never push a `v*` tag to the private repository.
 - Run the Rollback workflow only when the user explicitly asks to roll back.
 - There are no promotion PRs and no `uat` or `release` branches. Never force-push `test`,
   and never move or delete a `v*` tag.

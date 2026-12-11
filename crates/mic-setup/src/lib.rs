@@ -9,6 +9,7 @@
 //! The app uses this crate to check status (no rights needed) and to launch the
 //! `soundmixir-mic-setup` tool elevated for install and uninstall.
 
+pub mod diagnostics;
 pub mod elevation;
 pub mod install;
 pub mod plan;

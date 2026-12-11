@@ -25,7 +25,16 @@ fn stderr(output: &Output) -> String {
 fn no_command_is_a_usage_error() {
     let output = run_setup(&[]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("expected install, uninstall or status"));
+    assert!(stderr(&output).contains("expected install, uninstall, status or diagnose"));
+}
+
+#[test]
+fn diagnose_reports_without_administrator_rights() {
+    let output = run_setup(&["diagnose"]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = stdout(&output);
+    assert!(report.starts_with("Windows: "), "{report}");
+    assert!(report.contains("Mic mixer registration:"), "{report}");
 }
 
 #[test]
