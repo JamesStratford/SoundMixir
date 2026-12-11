@@ -11,8 +11,10 @@ use crate::application_catalog::{ApplicationCatalog, ApplicationChoice, SearchQu
 use crate::audio::controls::{AtomicF32, LevelMeters, LiveControls};
 use crate::audio::devices::{AudioEndpoint, EndpointList, list_endpoints};
 use crate::audio::engine::{AudioEngine, EffectConnection, EngineConfig, EngineStatus};
+use crate::audio::probe::{ProbeOutcome, probe_effect};
 use crate::audio::scope::Scope;
 use crate::audio::sources::SoundSource;
+use crate::diagnostics::{self, ReportInputs};
 use crate::hotkeys::{HotkeyAction, HotkeyService};
 use crate::settings::{Settings, ThemeChoice};
 use crate::theme::{self, Palette, icon};
@@ -53,11 +55,37 @@ pub enum MicMixerStatus {
     Active,
     /// Install or uninstall is running.
     Working,
+    /// Checking that Windows runs the effect on the microphone.
+    Checking,
+    /// Installed, but the last check found the effect doesn't run on this microphone.
+    NotWorking,
+}
+
+impl MicMixerStatus {
+    fn describe(self) -> &'static str {
+        match self {
+            MicMixerStatus::NotInstalled => "not installed on this microphone",
+            MicMixerStatus::Waiting => "installed, waiting for an app to use the mic",
+            MicMixerStatus::Active => "mixing into the mic",
+            MicMixerStatus::Working => "installing or uninstalling",
+            MicMixerStatus::Checking => "checking",
+            MicMixerStatus::NotWorking => "installed, but not running on this microphone",
+        }
+    }
 }
 
 /// An install or uninstall running on a background thread.
 struct PendingSetup {
     result: Receiver<anyhow::Result<String>>,
+    /// The microphone being installed on; `None` for an uninstall.
+    installing_on: Option<String>,
+}
+
+/// A check that Windows runs the effect on a microphone, and its result once known.
+struct MixerCheck {
+    microphone: String,
+    pending: Option<Receiver<ProbeOutcome>>,
+    outcome: Option<ProbeOutcome>,
 }
 
 pub struct SoundMixirApp {
@@ -91,6 +119,9 @@ pub struct SoundMixirApp {
     mixer_installed_on: Option<String>,
     checked_microphone: Option<Option<String>>,
     pending_setup: Option<PendingSetup>,
+    mixer_check: Option<MixerCheck>,
+    /// Where the last diagnostic report was saved, or why it couldn't be.
+    report_result: Option<Result<std::path::PathBuf, String>>,
     mark: Option<egui::TextureHandle>,
     settings_open: bool,
     /// The window height last asked for, so the resize is sent once per change.
@@ -166,6 +197,8 @@ impl SoundMixirApp {
             mixer_installed_on: None,
             checked_microphone: None,
             pending_setup: None,
+            mixer_check: None,
+            report_result: None,
             mark: load_mark(&creation.egui_ctx),
             settings_open: false,
             fitted_height: None,
@@ -190,11 +223,11 @@ impl SoundMixirApp {
         self.checked_microphone = None;
     }
 
-    /// First run convenience: the microphone Windows uses for calls is almost certainly
-    /// the one to mix into.
+    /// First run convenience: Windows' default recording device is the one apps set to
+    /// "Default" record from, so it is almost certainly the one to mix into.
     fn choose_default_microphone(&mut self) {
         if self.settings.microphone_device_id.is_none() {
-            self.settings.microphone_device_id = self.endpoints.default_microphone_id.clone();
+            self.settings.microphone_device_id = self.endpoints.suggested_microphone_id();
         }
     }
 
@@ -224,10 +257,83 @@ impl SoundMixirApp {
         if self.mixer_installed_on.is_none() {
             return MicMixerStatus::NotInstalled;
         }
-        match self.engine.effect_connection() {
-            EffectConnection::Mixing => MicMixerStatus::Active,
-            EffectConnection::Idle | EffectConnection::NotRunning => MicMixerStatus::Waiting,
+        if self.engine.effect_connection() == EffectConnection::Mixing {
+            return MicMixerStatus::Active;
         }
+        match self.current_mixer_check() {
+            Some(check) if check.pending.is_some() => MicMixerStatus::Checking,
+            Some(MixerCheck {
+                outcome: Some(ProbeOutcome::NotLoaded | ProbeOutcome::MicUnavailable(_)),
+                ..
+            }) => MicMixerStatus::NotWorking,
+            _ => MicMixerStatus::Waiting,
+        }
+    }
+
+    /// The last check, if it was of the microphone chosen now.
+    fn current_mixer_check(&self) -> Option<&MixerCheck> {
+        let microphone = self.settings.microphone_device_id.as_deref()?;
+        self.mixer_check
+            .as_ref()
+            .filter(|check| check.microphone.eq_ignore_ascii_case(microphone))
+    }
+
+    /// Records from the chosen mic for a moment to see whether Windows runs the effect.
+    fn start_mixer_check(&mut self) {
+        let Some(microphone) = self.settings.microphone_device_id.clone() else {
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probed = microphone.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(probe_effect(&probed));
+        });
+        self.mixer_check = Some(MixerCheck {
+            microphone,
+            pending: Some(receiver),
+            outcome: None,
+        });
+    }
+
+    fn poll_mixer_check(&mut self) {
+        let Some(check) = &mut self.mixer_check else {
+            return;
+        };
+        let Some(pending) = &check.pending else {
+            return;
+        };
+        match pending.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Ok(outcome) => {
+                check.outcome = Some(outcome);
+                check.pending = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                check.outcome = Some(ProbeOutcome::MicUnavailable("the check stopped".into()));
+                check.pending = None;
+            }
+        }
+    }
+
+    fn save_diagnostic_report(&mut self) {
+        let status = self.mic_mixer_status();
+        let check = self
+            .current_mixer_check()
+            .and_then(|check| check.outcome.as_ref());
+        let report = diagnostics::build_report(&ReportInputs {
+            endpoints: &self.endpoints,
+            microphone_id: self.settings.microphone_device_id.as_deref(),
+            source: self.source_label(),
+            mixer_status: status.describe().to_owned(),
+            last_check: check,
+        });
+        self.report_result = Some(match diagnostics::save_report(&report) {
+            Ok(path) => {
+                diagnostics::show_in_explorer(&path);
+                Ok(path)
+            }
+            Err(error) => Err(format!("{error:#}")),
+        });
     }
 
     fn register_saved_hotkeys(&mut self) {
@@ -336,23 +442,29 @@ impl SoundMixirApp {
             self.notice = Some("Choose the microphone to mix into first.".into());
             return;
         };
-        self.run_setup(vec!["install".into(), "--endpoint".into(), microphone]);
+        let arguments = vec!["install".into(), "--endpoint".into(), microphone.clone()];
+        self.run_setup(arguments, Some(microphone));
     }
 
     fn uninstall_mic_mixer(&mut self) {
-        self.run_setup(vec!["uninstall".into()]);
+        self.mixer_check = None;
+        self.run_setup(vec!["uninstall".into()], None);
     }
 
     /// Runs the setup tool elevated on a background thread. Setup restarts the Windows
     /// audio service, so streaming stops for the duration and resumes after.
-    fn run_setup(&mut self, arguments: Vec<String>) {
+    fn run_setup(&mut self, arguments: Vec<String>, installing_on: Option<String>) {
+        log::info!("running mic setup: {}", arguments.join(" "));
         self.stop_engine();
         let (sender, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
             let _ = sender.send(mic_setup::run_setup_elevated(&arguments));
         });
-        self.pending_setup = Some(PendingSetup { result });
+        self.pending_setup = Some(PendingSetup {
+            result,
+            installing_on,
+        });
     }
 
     fn poll_setup(&mut self) {
@@ -364,9 +476,18 @@ impl SoundMixirApp {
             Ok(outcome) => outcome,
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("setup stopped unexpectedly")),
         };
+        let installed_on = pending.installing_on.clone();
         self.pending_setup = None;
-        self.notice = outcome.err().map(|error| format!("{error:#}"));
+        match &outcome {
+            Ok(message) => log::info!("mic setup finished: {message}"),
+            Err(error) => log::error!("mic setup failed: {error:#}"),
+        }
+        self.notice = outcome.as_ref().err().map(|error| format!("{error:#}"));
         self.checked_microphone = None;
+        // Installing only registers the effect; check straight away that Windows runs it.
+        if outcome.is_ok() && installed_on.is_some() {
+            self.start_mixer_check();
+        }
     }
 
     fn handle_tray_requests(&mut self, context: &egui::Context) {
@@ -424,6 +545,7 @@ impl eframe::App for SoundMixirApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_setup();
+        self.poll_mixer_check();
         self.check_mixer_installation();
         let status = self.poll_engine_status();
         self.displayed_levels.update(&self.meters);
@@ -454,7 +576,11 @@ impl eframe::App for SoundMixirApp {
         self.sync_live_controls();
         self.keep_engine_running();
         self.save_settings_if_changed();
-        if status == EngineStatus::Running || self.pending_setup.is_some() {
+        let checking = self
+            .mixer_check
+            .as_ref()
+            .is_some_and(|check| check.pending.is_some());
+        if status == EngineStatus::Running || self.pending_setup.is_some() || checking {
             ui.ctx().request_repaint_after(METER_REFRESH);
         } else if self.is_source_chosen() {
             ui.ctx().request_repaint_after(ENGINE_CHECK);
@@ -630,17 +756,76 @@ impl SoundMixirApp {
                 MicMixerStatus::Waiting => (palette.waiting, "Ready"),
                 MicMixerStatus::Active => (palette.live, "Mixing"),
                 MicMixerStatus::Working => (palette.waiting, "Setting up…"),
+                MicMixerStatus::Checking => (palette.waiting, "Checking…"),
+                MicMixerStatus::NotWorking => (palette.error, "Not working"),
             };
             let hint = match status {
                 MicMixerStatus::NotInstalled => "The mic mixer isn't installed on this microphone",
                 MicMixerStatus::Waiting => "Installed: waiting for an app to use the mic",
                 MicMixerStatus::Active => "Mixing the source into the mic",
                 MicMixerStatus::Working => "Audio pauses briefly while Windows sets it up",
+                MicMixerStatus::Checking => {
+                    "Recording from the mic briefly to check the mixer runs"
+                }
+                MicMixerStatus::NotWorking => "Windows isn't running the mic mixer on this mic",
             };
             widgets::status_pill(ui, color, text).on_hover_text(hint);
         });
         self.microphone_picker(ui);
+        self.default_device_hint_ui(ui);
         self.mic_mixer_ui(ui, status);
+    }
+
+    /// Apps set to "Default" don't record from the chosen mic: say which one they use.
+    fn default_device_hint_ui(&self, ui: &mut egui::Ui) {
+        let Some(chosen) = self.settings.microphone_device_id.as_deref() else {
+            return;
+        };
+        if let Some(hint) = self.endpoints.default_device_hint(chosen) {
+            ui.add_space(4.0);
+            let color = Palette::of(ui).waiting;
+            ui.label(RichText::new(hint).small().color(color));
+        }
+    }
+
+    /// Why the effect isn't running, and what to try.
+    fn not_working_ui(&mut self, ui: &mut egui::Ui) {
+        let reason = match self
+            .current_mixer_check()
+            .and_then(|check| check.outcome.as_ref())
+        {
+            Some(ProbeOutcome::MicUnavailable(reason)) => {
+                format!("SoundMixir couldn't record from this mic: {reason}")
+            }
+            _ => "Windows didn't run the mic mixer when this mic was recorded. Try: \
+                  restart the PC; check Settings > System > Sound > this mic > Audio \
+                  enhancements isn't Off; or pick the mic your chat app records from. If it \
+                  still fails, save a diagnostic report and send it to the developer."
+                .to_owned(),
+        };
+        ui.add_space(4.0);
+        widgets::callout(ui, CalloutKind::Warning, &reason);
+    }
+
+    fn report_result_ui(&self, ui: &mut egui::Ui) {
+        let palette = Palette::of(ui);
+        match &self.report_result {
+            Some(Ok(path)) => {
+                ui.label(
+                    RichText::new(format!("Report saved to {}", path.display()))
+                        .small()
+                        .color(palette.weak_text),
+                );
+            }
+            Some(Err(error)) => {
+                ui.label(
+                    RichText::new(format!("Could not save the report: {error}"))
+                        .small()
+                        .color(palette.error),
+                );
+            }
+            None => {}
+        }
     }
 
     /// One-time setup of the effect that mixes SoundMixir into the real microphone.
@@ -664,22 +849,28 @@ impl SoundMixirApp {
                 }
                 ui.label(RichText::new(DRM_WARNING).small().color(weak));
             }
-            MicMixerStatus::Working => {
+            MicMixerStatus::Working | MicMixerStatus::Checking => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(
-                        RichText::new("Setting up… audio pauses briefly")
-                            .small()
-                            .color(weak),
-                    );
+                    let message = if status == MicMixerStatus::Working {
+                        "Setting up… audio pauses briefly"
+                    } else {
+                        "Checking that Windows runs the mic mixer…"
+                    };
+                    ui.label(RichText::new(message).small().color(weak));
                 });
             }
-            MicMixerStatus::Waiting | MicMixerStatus::Active => {
+            MicMixerStatus::Waiting | MicMixerStatus::Active | MicMixerStatus::NotWorking => {
+                if status == MicMixerStatus::NotWorking {
+                    self.not_working_ui(ui);
+                }
                 ui.horizontal(|ui| {
-                    let message = if status == MicMixerStatus::Active {
-                        "Apps using this mic hear the source when you're on air."
-                    } else {
-                        "Waiting for an app to start using the mic."
+                    let message = match status {
+                        MicMixerStatus::Active => {
+                            "Apps using this mic hear the source when you're on air."
+                        }
+                        MicMixerStatus::NotWorking => "Apps won't hear the source yet.",
+                        _ => "Waiting for an app to start using the mic.",
                     };
                     ui.label(RichText::new(message).small().color(weak));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -692,8 +883,35 @@ impl SoundMixirApp {
                         {
                             self.uninstall_mic_mixer();
                         }
+                        if status != MicMixerStatus::Active {
+                            let label = RichText::new("Test").small().color(weak);
+                            let test = egui::Button::new(label).frame_when_inactive(false);
+                            if ui
+                                .add(test)
+                                .on_hover_text(
+                                    "Record from the mic for a moment to check the mixer runs",
+                                )
+                                .clicked()
+                            {
+                                self.start_mixer_check();
+                            }
+                        }
+                        if status == MicMixerStatus::NotWorking {
+                            let label = RichText::new("Save report").small().color(weak);
+                            let report = egui::Button::new(label).frame_when_inactive(false);
+                            if ui
+                                .add(report)
+                                .on_hover_text("Save a diagnostic report to send to the developer")
+                                .clicked()
+                            {
+                                self.save_diagnostic_report();
+                            }
+                        }
                     });
                 });
+                if status == MicMixerStatus::NotWorking {
+                    self.report_result_ui(ui);
+                }
             }
         }
     }
@@ -929,6 +1147,10 @@ impl SoundMixirApp {
                 ui.separator();
                 ui.add_space(4.0);
                 self.window_ui(ui);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                self.troubleshooting_ui(ui);
                 ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close |= ui.button("Done").clicked();
@@ -978,6 +1200,27 @@ impl SoundMixirApp {
                 .small()
                 .color(palette.weak_text),
         );
+    }
+
+    fn troubleshooting_ui(&mut self, ui: &mut egui::Ui) {
+        let palette = Palette::of(ui);
+        widgets::card_title(ui, "Troubleshooting", |_| {});
+        if ui
+            .button("Save diagnostic report")
+            .on_hover_text("Saves a text file; nothing is sent anywhere")
+            .clicked()
+        {
+            self.save_diagnostic_report();
+        }
+        ui.label(
+            RichText::new(
+                "If apps don't hear SoundMixir, send this file to whoever helps you. It lists \
+                 your audio devices, the mic mixer's setup and recent logs.",
+            )
+            .small()
+            .color(palette.weak_text),
+        );
+        self.report_result_ui(ui);
     }
 
     fn window_ui(&mut self, ui: &mut egui::Ui) {

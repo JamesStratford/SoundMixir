@@ -29,14 +29,14 @@ struct InstallRecord {
     previous_values: Vec<ValueChange>,
 }
 
-fn record_path() -> Result<PathBuf> {
+pub(crate) fn record_path() -> Result<PathBuf> {
     let program_data = std::env::var_os("ProgramData").context("ProgramData is not set")?;
     Ok(PathBuf::from(program_data)
         .join("SoundMixir")
         .join("mic-install.json"))
 }
 
-fn installed_dll_path() -> Result<PathBuf> {
+pub(crate) fn installed_dll_path() -> Result<PathBuf> {
     let program_files = std::env::var_os("ProgramFiles").context("ProgramFiles is not set")?;
     Ok(PathBuf::from(program_files)
         .join("SoundMixir")

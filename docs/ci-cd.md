@@ -1,25 +1,51 @@
 # CI/CD
 
-Trunk-based delivery. `dev` is where work lands.
+Two repositories run the same pipeline:
+
+| Repository | Remote | Holds | Delivers |
+| --- | --- | --- | --- |
+| `JamesStratford/SoundMixir-private` | `origin` | All development: feature branches, `dev`, `test`, `hotfix/*`, full history | `uat` prerelease for testers |
+| `JamesStratford/SoundMixir` (public) | `public` | One squashed snapshot commit per release | `uat` release candidate, then the GitHub Releases users download |
+
+Trunk-based delivery in the private repository. `dev` is where work lands.
 `test` is a pointer you fast-forward to a `dev` commit when you want testers to have it:
-that push builds the release once and publishes it as the `uat` prerelease. A version
-tag on a UAT-delivered commit publishes those exact bytes as a GitHub Release. Hotfixes
-are short-lived `hotfix/*` branches cut from a release tag. Rollback re-pins an earlier
-release; tags never move.
+that push builds the release once and publishes it as the private `uat` prerelease.
+When a tested commit is ready to release, its tree is **published**: committed to the
+public `dev` as one snapshot commit, without any of the private history. The public
+repository then runs the same steps: `test` builds the snapshot, and an annotated version
+tag publishes those exact bytes as a GitHub Release. Hotfixes are short-lived `hotfix/*`
+branches cut from the released commit. Rollback re-pins an earlier public release; tags
+never move.
 
 ```text
-feature PR ──► dev            (no CI: checked locally before merging)
-                │
-   git push origin origin/dev:test ──► build ──► `uat` prerelease (testers)
-                                         │
+private (origin)
+  feature PR ──► dev            (no CI: checked locally before merging)
+                  │
+     git push origin origin/dev:test ──► build ──► private `uat` prerelease (testers)
+                                                     │ tested commit
+publish: git commit-tree <tested>^{tree} -p public/dev ──► PR into public dev (rebase merge)
+                                                     │
+public (public)                                      ▼
+     git push public public/dev:test ──► build ──► public `uat` release candidate
+                                                     │
                        git tag -a v1.06 ──► same bytes ──► GitHub Release v1.06 (Latest)
-hotfix/v1.06.1 (from tag v1.06) ──push──► build ──► `uat` ──tag v1.06.1──► Release v1.06.1
-Rollback workflow ──► pin v1.06 as Latest, withdraw the bad release ──► then hotfix forward
+     private tag published/v1.06 ──► the private commit v1.06 was made from
+
+hotfix/v1.06.1 (private, from published/v1.06) ──push──► build ──► private `uat`
+  snapshot -p v1.06 ──► public hotfix/v1.06.1 ──► build ──► tag v1.06.1 ──► Release v1.06.1
+Rollback workflow (public) ──► pin v1.06 as Latest, withdraw the bad release ──► hotfix forward
 ```
 
 Agents follow the step-by-step procedure, permissions and failure table in the
 [`promote-and-release` skill](../.claude/skills/promote-and-release/SKILL.md); in short,
-they push to `test`, push `hotfix/*`, tag a release or roll back only when the user asks.
+they push to `test`, push `hotfix/*`, publish, tag a release or roll back only when the
+user asks.
+
+The pipeline code is the same in both repositories and does not know which one it runs in.
+A snapshot's tree is identical to the private commit it was made from, so the public build
+compiles exactly the source testers had, though not necessarily byte-identical binaries.
+The public release ships the bytes of the public build, which went through the public
+`uat` candidate first.
 
 | Event | Jobs | Delivers |
 | --- | --- | --- |
@@ -31,9 +57,10 @@ they push to `test`, push `hotfix/*`, tag a release or roll back only when the u
 | **Actions → CI → Run workflow** on any other branch | **CI passed**: the same checks as a hotfix PR | Nothing |
 | **Actions → Rollback → Run workflow** | Pin an earlier release, optionally withdraw one | Changes which release is Latest |
 
-`CI passed` is the aggregate result for every event. Windows minutes bill at 2× on this
-private repository, so neither a PR into `dev` nor a merge to `dev` runs CI, and `dev`
-requires no status check. Whoever merges into `dev` runs the same checks locally first:
+`CI passed` is the aggregate result for every event. Windows minutes bill at 2× on the
+private repository (the public one runs free), so neither a PR into `dev` nor a merge to
+`dev` runs CI, and `dev` requires no status check. Whoever merges into the private `dev`
+runs the same checks locally first:
 
 ```sh
 cargo fmt --all --check
@@ -56,8 +83,9 @@ CI checks with exactly the compiler developers use and a new Rust release cannot
 One zip, `soundmixir-windows-x64.zip`, holding `SoundMixir.exe`,
 `soundmixir-mic-setup.exe` and `soundmixir_mic_apo.dll` side by side (the app finds the
 other two next to itself), with `LICENSE.txt` and `THIRD_PARTY_NOTICES.txt` beside them,
-plus `SHA256SUMS.txt`. Releases are on the repository's
-**Releases** page; only people with access to this private repository can download them.
+plus `SHA256SUMS.txt`. Releases are on the public repository's **Releases** page.
+Private `uat` builds can only be downloaded by people with access to the private
+repository.
 
 The version is the tag name and nothing else: `Cargo.toml`'s `version` is not bumped and
 is not read by the pipeline, because the build is made on `test` before any tag exists.
@@ -82,20 +110,59 @@ its notes show the commit and checksum. Each delivery replaces it.
 
 ## Releasing
 
-1. Send the commit to testers (above) and try it from the `uat` prerelease.
-2. Tag that commit with the release notes as the tag message, check it, and push:
+1. Send the commit to testers (above) and try it from the private `uat` prerelease.
+2. Publish that commit's tree to the public `dev` as one snapshot commit. Its parent is
+   the public `dev` head, so nothing from the private history goes with it:
 
    ```sh
-   git fetch origin
-   git tag -a v1.06 origin/test -m "- Added a hold-to-play hotkey" -m "- Fixed ..."
-   python scripts/changelog.py check v1.06
-   git push origin v1.06
+   git fetch origin && git fetch public
+   source=<tested sha>          # from the private uat notes, or origin/test
+   snapshot=$(git commit-tree "$source^{tree}" -p public/dev -m "SoundMixir 1.06")
+   git diff --quiet "$source" "$snapshot" && git rev-list --count public/dev.."$snapshot"   # 1
+   git push public "$snapshot":refs/heads/publish/v1.06
+   gh pr create -R JamesStratford/SoundMixir --base dev --head publish/v1.06 \
+     --title "SoundMixir 1.06" --body "Release snapshot."
+   gh pr merge -R JamesStratford/SoundMixir publish/v1.06 --rebase --delete-branch
    ```
 
-   Tag `origin/test` only if it still points at the build you tested; otherwise use
-   that build's SHA from the `uat` notes or its run summary.
-3. The tag's CI run publishes the release. If a required reviewer is set on the `release`
-   environment, approve the **Deliver release** job; that approval is the UAT sign-off.
+   The snapshot's author is the local `user.email`, which must be the GitHub noreply
+   address. Merge with **rebase**, which keeps that author; a squash merge would let
+   GitHub pick the author email.
+3. Build the snapshot in the public repository:
+
+   ```sh
+   git fetch public
+   git push public public/dev:test
+   ```
+
+   Its **Deliver to UAT** job publishes the public `uat` release candidate.
+4. Tag the snapshot with the release notes as the tag message, check it, and push. Then
+   record which private commit it came from:
+
+   ```sh
+   git tag -a v1.06 public/test -m "- Added a hold-to-play hotkey" -m "- Fixed ..."
+   python scripts/changelog.py check v1.06
+   git push public v1.06
+   git tag published/v1.06 "$source"
+   git push origin published/v1.06
+   ```
+
+5. The tag's CI run publishes the release. If a required reviewer is set on the public
+   `release` environment, approve the **Deliver release** job; that approval is the sign-off.
+
+Release tags live only in the public repository. Never push a `v*` tag to the private
+one: its CI would publish a private release. The `published/*` tags there do not trigger
+CI; they mark where each release came from, so the next release's notes are
+`git log --first-parent published/v1.06..<sha>`.
+
+### Contributions to the public repository
+
+Public pull requests are not merged on `public`, because the next snapshot would overwrite
+them. Port each one into a private feature PR, keeping the contributor as the commit
+author (`git cherry-pick`, or `git am` on the PR's `.patch`). Then close the public PR,
+saying the change ships in the next release. Add a
+`Co-authored-by: Name <their-noreply@users.noreply.github.com>` line to the snapshot's
+message (one `-m` per line) so GitHub credits them on the release commit.
 
 Versions look like `v1.06`; a hotfix adds a part, `v1.06.1`.
 
@@ -120,13 +187,25 @@ of the GitHub Release, followed by the checksum and a link to the UAT build.
 
 Use a hotfix when `dev` holds work that must not reach users yet.
 
-1. `git switch -c hotfix/v1.06.1 v1.06`, commit the fix (or cherry-pick it from `dev`),
-   push. The push builds and replaces the `uat` prerelease, so testers get the fix on top
-   of the released code.
-2. After testing, tag the hotfix branch head: `git tag -a v1.06.1 <commit> -m "- Fixed ..."`
-   and push the tag.
-3. Open a PR from `hotfix/v1.06.1` into `dev` so the fix is not lost (skip it if the fix
-   was cherry-picked from `dev`), then delete the branch after merge.
+1. In the private repository, `git switch -c hotfix/v1.06.1 published/v1.06`, commit the
+   fix (or cherry-pick it from `dev`), and push to `origin`. The push builds and replaces
+   the private `uat` prerelease, so testers get the fix on top of the released code.
+2. After testing, publish the hotfix head as a snapshot whose parent is the public release
+   commit, onto a public hotfix branch, which builds the public `uat` candidate:
+
+   ```sh
+   git fetch public
+   snapshot=$(git commit-tree "hotfix/v1.06.1^{tree}" -p "v1.06^{commit}" -m "SoundMixir 1.06.1")
+   git push public "$snapshot":refs/heads/hotfix/v1.06.1
+   ```
+
+3. When that run has delivered, tag it, push the tag, and record the source:
+   `git tag -a v1.06.1 "$snapshot" -m "- Fixed ..."`, `git push public v1.06.1`,
+   `git tag published/v1.06.1 hotfix/v1.06.1`, `git push origin published/v1.06.1`.
+4. Open a private PR from `hotfix/v1.06.1` into `dev` so the fix is not lost (skip it if
+   the fix was cherry-picked from `dev`), then delete the private branch after merge. The
+   public hotfix branch never merges into public `dev`: the next snapshot already holds
+   the fix, and the tag keeps the commit.
 
 PRs into a `hotfix/*` branch run the same checks as PRs into `dev`. A hotfix push
 replaces whatever `test` build testers had; move `test` again afterwards to put them
@@ -136,9 +215,10 @@ back on `dev`.
 
 Tags are immutable, so a rollback never touches git. It changes which release users get:
 
-1. **Actions → Rollback → Run workflow** (from `dev`), with `restore` set to the last good
-   version, e.g. `v1.06`, and `withdraw` set to the bad one, e.g. `v1.07`. Or locally:
-   `python scripts/rollback.py v1.06 --withdraw v1.07`.
+1. In the **public** repository, **Actions → Rollback → Run workflow** (from `dev`), with
+   `restore` set to the last good version, e.g. `v1.06`, and `withdraw` set to the bad
+   one, e.g. `v1.07`. Or locally:
+   `GH_REPO=JamesStratford/SoundMixir python scripts/rollback.py v1.06 --withdraw v1.07`.
    - `restore` becomes the repository's **Latest** release, which the README and
      `releases/latest` links point at.
    - `withdraw` becomes a prerelease whose notes start with a *Withdrawn* warning naming
@@ -148,11 +228,12 @@ Tags are immutable, so a rollback never touches git. It changes which release us
    installed the mic mixer, run **Uninstall** from that same version first (it restores
    the mic from its record in `%ProgramData%\SoundMixir\mic-install.json`), then install
    from the restored one.
-3. Roll forward: fix on `dev` (or on a `hotfix/*` branch from the restored tag) and
-   release a new version. The new release becomes Latest and ends the rollback.
+3. Roll forward: fix on the private `dev` (or on a `hotfix/*` branch from the restored
+   version's `published/*` tag) and publish and release a new version. The new release
+   becomes Latest and ends the rollback.
 
 Testers on `uat` roll back the same way the pipeline moves forward: revert the change on
-`dev` and push `dev` to `test` again. `test` never moves backwards.
+`dev` and push `dev` to `test` again. `test` never moves backwards, in either repository.
 
 ## Build once, release the same bytes
 
@@ -171,11 +252,24 @@ before it can be released.
 
 ## Repository setup
 
-These settings live in GitHub, not in YAML. They were applied when this pipeline was
-added; rerun them as a repository admin if they are ever lost.
+These settings live in GitHub, not in YAML. Both repositories have them; rerun them as a
+repository admin, for each, if they are ever lost.
 
 ```sh
-repo=JamesStratford/SoundMixir
+repo=JamesStratford/SoundMixir-private   # then again with repo=JamesStratford/SoundMixir
+```
+
+A local checkout needs both remotes. The private one is `origin`. It fetches no tags,
+because its old `v0.1.0` and `uat` tags clash with the public ones, except `published/*`:
+
+```sh
+git clone https://github.com/JamesStratford/SoundMixir-private.git SoundMixir && cd SoundMixir
+git config remote.origin.tagOpt --no-tags
+git config --add remote.origin.fetch '+refs/tags/published/*:refs/tags/published/*'
+git remote add public https://github.com/JamesStratford/SoundMixir.git
+git config user.email 84154265+JamesStratford@users.noreply.github.com
+gh repo set-default JamesStratford/SoundMixir-private
+git fetch origin && git fetch public
 ```
 
 1. **Environments.** `uat` deploys from branches `test` and `hotfix/*`. `release` deploys

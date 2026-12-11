@@ -4,10 +4,12 @@
 //! soundmixir-mic-setup install --endpoint <capture device id> [--dry-run] [--report <file>]
 //! soundmixir-mic-setup uninstall [--report <file>]
 //! soundmixir-mic-setup status --endpoint <capture device id>
+//! soundmixir-mic-setup diagnose [--endpoint <capture device id>]
 //! ```
 //!
 //! `install` and `uninstall` need administrator rights, except `--dry-run`, which only
-//! prints what would change.
+//! prints what would change. `diagnose` prints what Windows has on record about the mic
+//! mixer, for bug reports.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +30,7 @@ fn parse_options() -> Result<Options> {
     let mut arguments = std::env::args().skip(1);
     let command = arguments
         .next()
-        .context("expected install, uninstall or status")?;
+        .context("expected install, uninstall, status or diagnose")?;
     let mut options = Options {
         command,
         endpoint: None,
@@ -77,6 +79,9 @@ fn run(options: &Options) -> Result<String> {
             InstallState::Installed => "installed".into(),
             InstallState::NotInstalled => "not installed".into(),
         }),
+        ("diagnose", _) => Ok(mic_setup::diagnostics::describe_system(
+            options.endpoint.as_deref(),
+        )),
         (other, _) => bail!("unknown command {other}"),
     }
 }

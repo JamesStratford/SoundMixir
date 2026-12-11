@@ -3,10 +3,12 @@
 mod app;
 mod application_catalog;
 mod audio;
+mod diagnostics;
 #[cfg(test)]
 mod diagram_facts;
 mod executable_details;
 mod hotkeys;
+mod logging;
 mod settings;
 mod theme;
 mod tray;
@@ -20,8 +22,23 @@ use settings::Settings;
 /// The title bar and taskbar take the icon from the window, not from the exe's resources.
 const WINDOW_ICON_PNG: &[u8] = theme::MARK_PNG;
 
+/// A release build has no console, so a panic would vanish without a trace. Record it
+/// in the log first, where a diagnostic report finds it.
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        log::error!(
+            "panic on thread {}: {info}",
+            thread.name().unwrap_or("unnamed")
+        );
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    logging::init();
+    log_panics();
 
     let (settings, settings_error) = match Settings::load() {
         Ok(settings) => (settings, None),
@@ -46,7 +63,7 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "SoundMixir",
         options,
         Box::new(move |creation| {
@@ -56,5 +73,9 @@ fn main() -> eframe::Result {
             };
             Ok(Box::new(SoundMixirApp::new(creation, startup)))
         }),
-    )
+    );
+    if let Err(error) = &result {
+        log::error!("the window could not run: {error}");
+    }
+    result
 }
